@@ -290,6 +290,31 @@ def get_all_sources():
         return [dict(row) for row in rows]
 
 
+def get_current_memory(conn, memory_id):
+    """
+    Retrieve an existing memory and ensure it is current.
+
+    Shared validation for operations that modify or replace
+    an existing memory.
+    """
+
+    memory = conn.execute("""
+        SELECT *
+        FROM memories
+        WHERE memory_id = ?
+    """, (memory_id,)).fetchone()
+
+    if memory is None:
+        raise ValueError(
+            f"Memory {memory_id} does not exist."
+        )
+
+    if memory["status"] != "current":
+        raise ValueError(
+            f"Memory {memory_id} is not current."
+        )
+
+    return dict(memory)
 
 def execute_decisions(
     facts,
@@ -311,13 +336,46 @@ def execute_decisions(
 
     # Prevent multiple state-changing decisions from
     # targeting the same existing memory in one batch.
+    # Validate decision structure before starting database operations.
+
+    supported_actions = {
+        "ADD_NEW",
+        "REPLACE",
+        "MODIFY",
+        "COEXIST",
+        "REJECT",
+        "DUPLICATE"
+    }
+
     modified_targets = set()
 
     for decision in decisions:
-        action = decision["action"]
-        target_id = decision.get("target_memory_id")
 
+        action = decision.get("action")
+        target_id = decision.get("target_memory_id")
+        reason = decision.get("reason")
+
+        # Validate action.
+        if action not in supported_actions:
+            raise ValueError(
+                f"Unsupported decision action: {action}"
+            )
+
+        # Every decision must have an explanation.
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(
+                f"{action} decision requires a non-empty reason."
+            )
+
+        # ADD_NEW must not target an existing memory.
+        if action == "ADD_NEW" and target_id is not None:
+            raise ValueError(
+                "ADD_NEW decision must not have a target memory ID."
+            )
+
+        # REPLACE and MODIFY require an existing target.
         if action in {"REPLACE", "MODIFY"}:
+
             if target_id is None:
                 raise ValueError(
                     f"{action} decision requires a target memory ID."
@@ -330,6 +388,18 @@ def execute_decisions(
                 )
 
             modified_targets.add(target_id)
+
+        # DUPLICATE must reference an existing memory.
+        if action == "DUPLICATE" and target_id is None:
+            raise ValueError(
+                "DUPLICATE decision requires a target memory ID."
+            )
+
+        # COEXIST must reference an existing memory.
+        if action == "COEXIST" and target_id is None:
+            raise ValueError(
+                "COEXIST decision requires a target memory ID."
+            )
 
 
     recorded_at = datetime.now(timezone.utc).isoformat()
@@ -350,6 +420,17 @@ def execute_decisions(
                 "duplicate_submission": True,
                 "results": []
             }
+
+        
+        # Validate all referenced memories before making any writes.
+        for decision in decisions:
+
+            action = decision["action"]
+            target_id = decision.get("target_memory_id")
+
+            if action in {"REPLACE", "MODIFY", "DUPLICATE", "COEXIST"}:
+                get_current_memory(conn, target_id)
+
 
         # Store the original information once for this submission.
         cursor = conn.execute("""
@@ -414,19 +495,34 @@ def execute_decisions(
                     "fact": fact
                 }
 
+
+                # Persist the relationship for COEXIST decisions.
+                if action == "COEXIST" and target_id is not None:
+
+                    conn.execute("""
+                        INSERT OR IGNORE INTO memory_relationships (
+                            source_memory_id,
+                            target_memory_id,
+                            relationship_type,
+                            source_id,
+                            created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (
+                        memory_id,
+                        target_id,
+                        relationship or "RELATED_TO",
+                        source_id,
+                        recorded_at
+                    ))
+
+
+
             elif action == "REPLACE":
 
-                old = conn.execute("""
-                    SELECT * FROM memories
-                    WHERE memory_id = ?
-                """, (target_id,)).fetchone()
+                old = get_current_memory(conn, target_id)
 
-                if old is None or old["status"] != "current":
-                    raise ValueError(
-                        f"Cannot replace unavailable current memory: {target_id}"
-                    )
-
-                previous_state = dict(old)
+                previous_state = old
 
                 # Preserve existing context if the incoming fact
                 # does not explicitly provide a new context.
@@ -510,17 +606,9 @@ def execute_decisions(
 
             elif action == "MODIFY":
 
-                old = conn.execute("""
-                    SELECT * FROM memories
-                    WHERE memory_id = ?
-                """, (target_id,)).fetchone()
+                old = get_current_memory(conn, target_id)
 
-                if old is None or old["status"] != "current":
-                    raise ValueError(
-                        f"Cannot modify unavailable current memory: {target_id}"
-                    )
-
-                previous_state = dict(old)
+                previous_state = old
 
                 conn.execute("""
                    UPDATE memories
@@ -556,15 +644,7 @@ def execute_decisions(
 
             elif action == "DUPLICATE":
 
-                old = conn.execute("""
-                    SELECT * FROM memories
-                    WHERE memory_id = ?
-                """, (target_id,)).fetchone()
-
-                if old is None:
-                    raise ValueError(
-                        f"Duplicate target memory not found: {target_id}"
-                    )
+                old = get_current_memory(conn, target_id)
 
                 previous_state = dict(old)
                 memory_id = target_id
@@ -592,7 +672,7 @@ def execute_decisions(
           
             history_target_id = (
                 target_id
-                if action in {"REPLACE", "MODIFY", "DUPLICATE"}
+                if action in {"REPLACE", "MODIFY", "DUPLICATE", "COEXIST"}
                 else memory_id
             )
           

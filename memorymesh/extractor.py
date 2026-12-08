@@ -1,20 +1,9 @@
-import os
-
-from google import genai
-from google.genai import types
 
 from memorymesh.schemas import ExtractionResult
+from memorymesh.llm_client import generate_structured_response
 
 
 def extract_facts(statement: str) -> ExtractionResult:
-
-    api_key = os.getenv("GEMINI_API_KEY")
-    model = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite")
-
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY is missing from .env")
-
-    client = genai.Client(api_key=api_key)
 
     prompt = f"""
 You are an information extraction component for MemoryMesh.
@@ -70,17 +59,8 @@ User statement:
 {statement}
 """
 
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ExtractionResult,
-            temperature=0
-        )
+    return generate_structured_response(
+        prompt=prompt,
+        schema=ExtractionResult,
+        task_name="fact extraction"
     )
-
-    if not response.text:
-        raise ValueError("Gemini returned an empty response")
-
-    return ExtractionResult.model_validate_json(response.text)
